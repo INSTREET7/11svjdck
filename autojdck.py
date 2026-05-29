@@ -45,6 +45,9 @@ from PIL import Image  #用于图像处理
 import platform  #判断系统类型
 import zipfile  #用于解压文件
 from datetime import datetime #获取时间
+import stat  #用于设置文件权限
+import json  #用于安全序列化
+from urllib.parse import urlparse  #用于URL验证
 
 
 
@@ -61,10 +64,11 @@ async def ifconfigfile():                           #判断有没有配置文件
 'qlip=http://192.168.1.1:5700\n',
 'client_id=*******\n',
 'client_secret=*******\n',
-'517123248#ya21udb95#我是备注1\n',
-'15611167798#123456789#我是备注2\n',
+'手机号#密码#备注1\n',
+'手机号#密码#备注2\n',
 ]
-        with open(configfile, 'w', encoding='utf-8') as file:     #打开配置文件
+        fd = os.open(configfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as file:     #打开配置文件
             file.writelines(configdata)       #写入configdata的内容到配置文件
             print('已在当前脚本目录下生成了配置文件，请修改后再运行')
             await asyncio.sleep(10)  # 等待10秒，等待
@@ -114,7 +118,7 @@ async def init_chrome():        #判断chrome是否存在，不存在则下载�
         else:
             print('貌似第一次使用，未找到chrome，正在下载chrome浏览器....')
 
-            chromeurl = 'http://npm.taobao.org/mirrors/chromium-browser-snapshots/Win_x64/588429/chrome-win32.zip'        #定义下载地址
+            chromeurl = 'https://cdn.npmmirror.com/binaries/chromium-browser-snapshots/Win_x64/588429/chrome-win32.zip'        #定义下载地址
             target_file = 'chrome-win.zip'                                                          #定义下载文件名
             await download_file(chromeurl, target_file)           #下载
             with zipfile.ZipFile(target_file, 'r') as zip_ref:
@@ -166,6 +170,12 @@ async def initql():        #初始化青龙并获取青龙的token
                 elif 'client_secret=' in line:
                     client_secret = line.split('client_secret=')[-1].strip()     #同上
 
+        parsed_qlip = urlparse(qlip) if qlip else None
+        if parsed_qlip and parsed_qlip.scheme not in ('http', 'https'):
+            print('青龙IP配置出错，仅支持http/https协议')
+            await asyncio.sleep(10)
+            raise SystemExit
+
         if not qlip or not client_id or not client_secret:         #如果没有三个参数变量没有值，就报下面的错误，单个检测报错
             if not qlip:
                 print('青龙IP配置出错，请确认配置文件')
@@ -179,7 +189,9 @@ async def initql():        #初始化青龙并获取青龙的token
             raise SystemExit
 
         async with aiohttp.ClientSession() as session:                #获取青龙的token
-            async with session.get(f"{qlip}/open/auth/token?client_id={client_id}&client_secret={client_secret}") as response:
+            auth_url = f"{qlip}/open/auth/token"
+            auth_params = {'client_id': client_id, 'client_secret': client_secret}
+            async with session.get(auth_url, params=auth_params) as response:
                 dicts = await response.json()
                 print('已连接青龙容器...')
             return dicts['data']['token']
@@ -213,11 +225,12 @@ async def qlenvs():   #获取青龙全部jdck变量
 
 async def push_message(qltoken, notes):
     js_file = 'JdckNotify.js'
+    safe_notes = json.dumps(notes, ensure_ascii=False)
     push_data = """
 const notify = require('./sendNotify')
-const message = ["{} 账号需要验证登录"];
+const message = [{} + " 账号需要验证登录"];
 notify.sendNotify(`JDCK登录验证通知`, message)
-""".format(notes)       #脚本内容，{}是notes变量内容
+""".format(safe_notes)       #脚本内容，{}是notes变量内容
     data = {
         "filename": js_file,
         "path": "./",
@@ -359,9 +372,13 @@ async def SubmitCK(page, notes):  #提交ck
             pt_key = cookie['value']                             #把值设置到变量pt_key
         elif cookie['name'] == 'pt_pin':                             #找到pt_pin的值
             pt_pin = cookie['value']                             #把值设置到变量pt_pin
-    print('{} 登录成功 pt_key={};pt_pin={};'.format(notes, pt_key, pt_pin))    # 打印 pt_key 和 pt_pin 值
-    with open('jdck.log', 'a+', encoding='utf-8') as file:    #打开文件
-        content = '{}   {}   pt_key={};pt_pin={};\n'.format(datetime.now().strftime('%Y-%m-%d %H:%M:%S'), notes, pt_key, pt_pin)   # 构造要写入文件的字符串
+    masked_key = pt_key[:4] + '***' if len(pt_key) > 4 else '***'
+    masked_pin = pt_pin[:4] + '***' if len(pt_pin) > 4 else '***'
+    print('{} 登录成功 pt_key={};pt_pin={};'.format(notes, masked_key, masked_pin))
+    log_path = 'jdck.log'
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, 'a', encoding='utf-8') as file:    #打开文件
+        content = '{}   {}   pt_key={};pt_pin={};\n'.format(datetime.now().strftime('%Y-%m-%d %H:%M:%S'), notes, masked_key, masked_pin)   # 构造要写入文件的字符串
         file.write(content)  # 写入文件
     found_ddhhs = False                             #初始化循环变量，用于后面找不到变量的解决方式
     for env in envs:
@@ -536,5 +553,5 @@ async def main():  # 打开并读取配置文件，主程序
     await print_message('完成全部登录')
     await asyncio.sleep(10)  # 等待10秒，等待
 
-asyncio.get_event_loop().run_until_complete(main())  #使用异步I/O循环运行main()函数，启动整个自动登录和滑块验证流程。
+asyncio.run(main())  #使用异步I/O循环运行main()函数，启动整个自动登录和滑块验证流程。
 
